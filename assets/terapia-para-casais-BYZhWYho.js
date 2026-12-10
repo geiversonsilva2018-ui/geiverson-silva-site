@@ -1,0 +1,1 @@
+import{a as e}from"./index-DY_9nFOq.js";var t=e();function n(){return(0,t.jsx)(`div`,{children:`Terapia para Casais`})}export{n as component};
