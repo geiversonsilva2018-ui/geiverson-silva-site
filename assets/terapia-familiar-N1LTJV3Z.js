@@ -1,0 +1,1 @@
+import{a as e}from"./index-C2oNzVG8.js";var t=e();function n(){return(0,t.jsx)(`div`,{children:`Terapia Familiar`})}export{n as component};
