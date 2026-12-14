@@ -12,3 +12,5 @@ Allow: /
 
 User-agent: *
 Allow: /
+
+Sitemap: https://geiversonsilva2018-ui.github.io/geiverson-silva-site/sitemap.xml
