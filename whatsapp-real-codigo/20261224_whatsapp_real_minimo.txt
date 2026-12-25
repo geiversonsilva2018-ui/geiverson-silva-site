@@ -1,0 +1,158 @@
+-- PsicoEscala WhatsApp interno — etapa real mínima
+-- Executar uma vez no Supabase psico-escalas. Sem cartão, sem número
+-- profissional como canal. Resumo administrativo mínimo, isolado por
+-- e-mail do profissional logado. Nada de evolução/diagnóstico/escore/
+-- gravação/transcrição/laudo criado pelo robô.
+
+create table if not exists public.whatsapp_canal (
+  id integer primary key default 1 check (id = 1),
+  ativo boolean not null default true,
+  atualizado_em timestamptz not null default now()
+);
+insert into public.whatsapp_canal (id, ativo) values (1, true)
+on conflict (id) do nothing;
+
+create table if not exists public.whatsapp_profissionais (
+  telefone text primary key,
+  email text not null,
+  nome_exibicao text not null default '',
+  papel text not null default 'colega' check (papel in ('admin','colega')),
+  status text not null default 'ativo' check (status in ('ativo','pausado','cancelado')),
+  funcoes jsonb not null default '{}'::jsonb,
+  atualizado_em timestamptz not null default now()
+);
+create index if not exists whatsapp_profissionais_email_idx
+  on public.whatsapp_profissionais (email);
+
+create table if not exists public.whatsapp_resumos (
+  email text primary key,
+  agenda_hoje jsonb not null default '[]'::jsonb,
+  agenda_amanha jsonb not null default '[]'::jsonb,
+  pendencias jsonb not null default '{}'::jsonb,
+  pagamentos_mes jsonb not null default '{}'::jsonb,
+  backup_status jsonb not null default '{}'::jsonb,
+  versao text not null default '',
+  atualizado_em timestamptz not null default now()
+);
+
+create table if not exists public.whatsapp_confirmacoes (
+  id uuid primary key default gen_random_uuid(),
+  telefone text not null,
+  email text not null,
+  tipo text not null,
+  dado jsonb not null default '{}'::jsonb,
+  expira_em timestamptz not null,
+  status text not null default 'pendente'
+    check (status in ('pendente','confirmada','cancelada','vencida')),
+  criado_em timestamptz not null default now()
+);
+create index if not exists whatsapp_confirmacoes_tel_idx
+  on public.whatsapp_confirmacoes (telefone, status, criado_em desc);
+
+create table if not exists public.whatsapp_comandos (
+  id uuid primary key default gen_random_uuid(),
+  email text not null,
+  telefone text not null,
+  tipo text not null,
+  dado jsonb not null default '{}'::jsonb,
+  status text not null default 'pendente'
+    check (status in ('pendente','aplicado','erro','cancelado')),
+  criado_em timestamptz not null default now(),
+  aplicado_em timestamptz
+);
+create index if not exists whatsapp_comandos_email_idx
+  on public.whatsapp_comandos (email, status, criado_em);
+
+-- Registro mínimo: sem texto da mensagem, sem nome de paciente, sem clínico.
+create table if not exists public.whatsapp_registro (
+  id bigint generated always as identity primary key,
+  telefone_hash text not null,
+  tipo text not null,
+  resultado text not null,
+  criado_em timestamptz not null default now()
+);
+
+-- Idempotência: compatível com a tabela do piloto já criada.
+create table if not exists public.whatsapp_mensagens_processadas (
+  message_id text primary key,
+  criado_em timestamptz not null default now()
+);
+alter table public.whatsapp_mensagens_processadas
+  add column if not exists message_id text;
+alter table public.whatsapp_mensagens_processadas
+  add column if not exists criado_em timestamptz not null default now();
+do $$
+begin
+  if exists (select 1 from information_schema.columns
+             where table_schema='public'
+               and table_name='whatsapp_mensagens_processadas'
+               and column_name='wamid') then
+    execute 'alter table public.whatsapp_mensagens_processadas alter column wamid drop not null';
+  end if;
+end $$;
+create unique index if not exists whatsapp_msg_message_id_uidx
+  on public.whatsapp_mensagens_processadas (message_id)
+  where message_id is not null;
+
+alter table public.whatsapp_canal enable row level security;
+alter table public.whatsapp_profissionais enable row level security;
+alter table public.whatsapp_resumos enable row level security;
+alter table public.whatsapp_confirmacoes enable row level security;
+alter table public.whatsapp_comandos enable row level security;
+alter table public.whatsapp_registro enable row level security;
+alter table public.whatsapp_mensagens_processadas enable row level security;
+
+-- Canal: logado lê; só admin altera pelo painel.
+drop policy if exists "whatsapp canal le" on public.whatsapp_canal;
+create policy "whatsapp canal le" on public.whatsapp_canal
+  for select to authenticated using (true);
+drop policy if exists "whatsapp canal admin altera" on public.whatsapp_canal;
+create policy "whatsapp canal admin altera" on public.whatsapp_canal
+  for update to authenticated
+  using ((auth.jwt() ->> 'email') = 'geiversonsilva2018@gmail.com')
+  with check ((auth.jwt() ->> 'email') = 'geiversonsilva2018@gmail.com');
+
+-- Profissionais: cada um só a própria linha; admin vê/altera todas.
+drop policy if exists "whatsapp prof le proprio ou admin" on public.whatsapp_profissionais;
+create policy "whatsapp prof le proprio ou admin" on public.whatsapp_profissionais
+  for select to authenticated
+  using ((auth.jwt() ->> 'email') = email
+      or (auth.jwt() ->> 'email') = 'geiversonsilva2018@gmail.com');
+drop policy if exists "whatsapp prof cria proprio ou admin" on public.whatsapp_profissionais;
+create policy "whatsapp prof cria proprio ou admin" on public.whatsapp_profissionais
+  for insert to authenticated
+  with check ((auth.jwt() ->> 'email') = email
+      or (auth.jwt() ->> 'email') = 'geiversonsilva2018@gmail.com');
+drop policy if exists "whatsapp prof altera proprio ou admin" on public.whatsapp_profissionais;
+create policy "whatsapp prof altera proprio ou admin" on public.whatsapp_profissionais
+  for update to authenticated
+  using ((auth.jwt() ->> 'email') = email
+      or (auth.jwt() ->> 'email') = 'geiversonsilva2018@gmail.com')
+  with check ((auth.jwt() ->> 'email') = email
+      or (auth.jwt() ->> 'email') = 'geiversonsilva2018@gmail.com');
+
+-- Resumo: só o dono lê/escreve pelo painel. Edge Function usa service role.
+drop policy if exists "whatsapp resumo proprio" on public.whatsapp_resumos;
+create policy "whatsapp resumo proprio" on public.whatsapp_resumos
+  for all to authenticated
+  using ((auth.jwt() ->> 'email') = email)
+  with check ((auth.jwt() ->> 'email') = email);
+
+-- Comandos pendentes: dono lê e marca aplicado; criação só pela Edge Function.
+drop policy if exists "whatsapp comandos le proprio" on public.whatsapp_comandos;
+create policy "whatsapp comandos le proprio" on public.whatsapp_comandos
+  for select to authenticated
+  using ((auth.jwt() ->> 'email') = email);
+drop policy if exists "whatsapp comandos marca proprio" on public.whatsapp_comandos;
+create policy "whatsapp comandos marca proprio" on public.whatsapp_comandos
+  for update to authenticated
+  using ((auth.jwt() ->> 'email') = email)
+  with check ((auth.jwt() ->> 'email') = email);
+
+-- confirmacoes/registro/mensagens_processadas: sem policy pública.
+-- Somente service_role (Edge Function) acessa.
+
+comment on table public.whatsapp_resumos is
+  'Resumo administrativo minimo do WhatsApp interno: primeiro nome, hora, modo e contadores. Sem evolucao, diagnostico, escore, gravacao ou transcricao.';
+comment on table public.whatsapp_registro is
+  'Registro minimo sem conteudo clinico: hash do telefone, tipo e resultado.';

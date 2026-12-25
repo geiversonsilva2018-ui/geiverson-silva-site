@@ -1,0 +1,326 @@
+// PsicoEscala — WhatsApp interno, etapa real mínima (número de teste Meta)
+// Secrets somente via Supabase Edge Function secrets. Nunca no código/chat:
+// WHATSAPP_VERIFY_TOKEN, WHATSAPP_ACCESS_TOKEN, WHATSAPP_PHONE_NUMBER_ID,
+// META_APP_SECRET, WHATSAPP_ALLOWED_SENDERS, SUPABASE_URL,
+// SUPABASE_SERVICE_ROLE_KEY.
+// Real mínimo: menu, agenda hoje/amanhã (resumo sincronizado pelo painel,
+// só primeiro nome/hora/modo), pendências por contador, pagamentos do mês
+// por total, backup/status, dúvidas, criar sessão e cadastrar paciente com
+// confirmação 1/2 (5 min) virando comando pendente para o painel aplicar,
+// pausar tudo e revogar colegas (admin, com confirmação).
+// Nunca: evolução, diagnóstico, escore, gravação, transcrição, laudo criado
+// pelo robô, documento inventado, link falso, envio direto ao paciente.
+
+const env = (name: string) => Deno.env.get(name) ?? "";
+const ADMIN_EMAIL = "geiversonsilva2018@gmail.com";
+
+function timingSafeEqual(a: string, b: string): boolean {
+  const aa = new TextEncoder().encode(a);
+  const bb = new TextEncoder().encode(b);
+  if (aa.length !== bb.length) return false;
+  let diff = 0;
+  for (let i = 0; i < aa.length; i++) diff |= aa[i] ^ bb[i];
+  return diff === 0;
+}
+async function sha256Hex(text: string): Promise<string> {
+  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+async function validSignature(req: Request, raw: string): Promise<boolean> {
+  const secret = env("META_APP_SECRET");
+  const header = req.headers.get("x-hub-signature-256") ?? "";
+  if (!secret || !header.startsWith("sha256=")) return false;
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret),
+    { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(raw));
+  const hex = [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  return timingSafeEqual(hex, header.slice(7).toLowerCase());
+}
+const digits = (v: string) => String(v ?? "").replace(/\D/g, "");
+const norm = (t: string) => String(t ?? "").toLowerCase().normalize("NFD")
+  .replace(/[\u0300-\u036f]/g, "").replace(/\s+/g, " ").trim();
+const reply = (lines: string[]) => lines.slice(0, 11).concat(["Fim"]).join("\n");
+
+async function db(path: string, init: RequestInit = {}): Promise<any> {
+  const url = env("SUPABASE_URL"), key = env("SUPABASE_SERVICE_ROLE_KEY");
+  if (!url || !key) throw new Error("supabase_secrets_missing");
+  const res = await fetch(`${url.replace(/\/$/, "")}/rest/v1/${path}`, {
+    ...init,
+    headers: { apikey: key, Authorization: `Bearer ${key}`,
+      "Content-Type": "application/json", ...(init.headers ?? {}) },
+  });
+  if (!res.ok) throw new Error(`db_${res.status}_${path.split("?")[0]}`);
+  const text = await res.text();
+  return text ? JSON.parse(text) : null;
+}
+async function registrar(tel: string, tipo: string, resultado: string) {
+  try {
+    await db("whatsapp_registro", { method: "POST",
+      headers: { Prefer: "return=minimal" },
+      body: JSON.stringify({ telefone_hash: await sha256Hex(tel), tipo, resultado }) });
+  } catch (_) { /* registro nunca derruba a resposta */ }
+}
+async function alreadyProcessed(messageId: string): Promise<boolean> {
+  if (!messageId) return false;
+  try {
+    await db("whatsapp_mensagens_processadas", { method: "POST",
+      headers: { Prefer: "return=minimal" },
+      body: JSON.stringify({ message_id: messageId }) });
+    return false;
+  } catch (e) {
+    if (String(e).includes("db_409")) return true;
+    throw e;
+  }
+}
+async function sendText(to: string, body: string): Promise<void> {
+  const token = env("WHATSAPP_ACCESS_TOKEN"), id = env("WHATSAPP_PHONE_NUMBER_ID");
+  if (!token || !id) throw new Error("whatsapp_secrets_missing");
+  const res = await fetch(`https://graph.facebook.com/v21.0/${id}/messages`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ messaging_product: "whatsapp", recipient_type: "individual",
+      to, type: "text", text: { preview_url: false, body } }),
+  });
+  if (!res.ok) throw new Error(`graph_send_${res.status}`);
+}
+
+type Prof = { telefone: string; email: string; nome_exibicao: string;
+  papel: string; status: string; funcoes: Record<string, boolean> };
+
+async function profissional(tel: string): Promise<Prof | null> {
+  const rows = await db(`whatsapp_profissionais?telefone=eq.${tel}&select=*`);
+  if (Array.isArray(rows) && rows[0]) return rows[0] as Prof;
+  // Transição do piloto: remetente da lista fechada é o admin até o painel
+  // sincronizar a linha dele. Colega nunca entra por esta porta.
+  const allowed = new Set(env("WHATSAPP_ALLOWED_SENDERS").split(",").map(digits).filter(Boolean));
+  if (allowed.has(tel)) {
+    return { telefone: tel, email: ADMIN_EMAIL, nome_exibicao: "Geiverson",
+      papel: "admin", status: "ativo", funcoes: {} };
+  }
+  return null;
+}
+const pode = (p: Prof, f: string) =>
+  !p.funcoes || Object.keys(p.funcoes).length === 0 || p.funcoes[f] !== false;
+
+async function resumo(email: string): Promise<any | null> {
+  const rows = await db(`whatsapp_resumos?email=eq.${encodeURIComponent(email)}&select=*`);
+  return Array.isArray(rows) && rows[0] ? rows[0] : null;
+}
+function resumoVelho(r: any): boolean {
+  if (!r?.atualizado_em) return true;
+  return Date.now() - new Date(r.atualizado_em).getTime() > 24 * 3600 * 1000;
+}
+const semResumo = () => reply([
+  "Ainda não tenho seu resumo real sincronizado.",
+  "Abra o PsicoEscala logado, Configurações, WhatsApp interno, Sincronizar agora.",
+  "Nada fictício foi mostrado."]);
+
+async function pedirConfirmacao(p: Prof, tipo: string, dado: any, linhas: string[]) {
+  await db("whatsapp_confirmacoes", { method: "POST",
+    headers: { Prefer: "return=minimal" },
+    body: JSON.stringify({ telefone: p.telefone, email: p.email, tipo, dado,
+      expira_em: new Date(Date.now() + 5 * 60000).toISOString() }) });
+  await registrar(p.telefone, tipo, "aguardando confirmacao");
+  return reply(linhas.concat(["1 confirmar, 2 cancelar. Vale por 5 minutos."]));
+}
+
+async function confirmar(p: Prof, escolha: string): Promise<string> {
+  const rows = await db(
+    `whatsapp_confirmacoes?telefone=eq.${p.telefone}&status=eq.pendente&order=criado_em.desc&limit=1&select=*`);
+  const c = Array.isArray(rows) ? rows[0] : null;
+  if (!c) return reply(["Nenhuma confirmação pendente. Nada foi alterado. Mande menu."]);
+  const vencida = Date.now() > new Date(c.expira_em).getTime();
+  const novoStatus = vencida ? "vencida" : escolha === "2" ? "cancelada" : "confirmada";
+  await db(`whatsapp_confirmacoes?id=eq.${c.id}`, { method: "PATCH",
+    headers: { Prefer: "return=minimal" }, body: JSON.stringify({ status: novoStatus }) });
+  if (vencida) { await registrar(p.telefone, c.tipo, "confirmacao vencida");
+    return reply(["Confirmação vencida. Nada foi alterado. Peça de novo."]); }
+  if (escolha === "2") { await registrar(p.telefone, c.tipo, "cancelado");
+    return reply(["Cancelado. Nada foi alterado."]); }
+  if (c.tipo === "pausar-tudo") {
+    if (p.papel !== "admin") return reply(["Só o administrador pausa tudo. Nada foi alterado."]);
+    await db("whatsapp_canal?id=eq.1", { method: "PATCH",
+      headers: { Prefer: "return=minimal" },
+      body: JSON.stringify({ ativo: false, atualizado_em: new Date().toISOString() }) });
+    await registrar(p.telefone, c.tipo, "canal pausado");
+    return reply(["WhatsApp interno pausado para todos.",
+      "Reative no painel: Configurações, WhatsApp interno."]);
+  }
+  if (c.tipo === "revogar-colegas") {
+    if (p.papel !== "admin") return reply(["Só o administrador revoga colegas. Nada foi alterado."]);
+    await db("whatsapp_profissionais?papel=eq.colega", { method: "PATCH",
+      headers: { Prefer: "return=minimal" },
+      body: JSON.stringify({ status: "cancelado", atualizado_em: new Date().toISOString() }) });
+    await registrar(p.telefone, c.tipo, "colegas revogados");
+    return reply(["Acesso dos colegas cancelado. O seu continua ativo."]);
+  }
+  // criar-sessao / cadastrar-paciente: comando pendente, painel aplica.
+  await db("whatsapp_comandos", { method: "POST",
+    headers: { Prefer: "return=minimal" },
+    body: JSON.stringify({ email: p.email, telefone: p.telefone, tipo: c.tipo, dado: c.dado }) });
+  await registrar(p.telefone, c.tipo, "comando pendente para o painel");
+  if (c.tipo === "criar-sessao") {
+    return reply([`Registrado: sessão com ${c.dado.nome}, ${c.dado.quando}, ${c.dado.modo}.`,
+      "Entra na sua agenda quando você abrir o PsicoEscala logado e sincronizar.",
+      "Caminho: Agenda, depois ficha do paciente, Gravação e transcrição."]);
+  }
+  return reply([`Registrado: cadastrar ${c.dado.nome}.`,
+    "A ficha é criada quando você abrir o PsicoEscala logado e sincronizar.",
+    "Complete os dados no painel. Nada foi inventado."]);
+}
+
+async function comando(p: Prof, textoRaw: string): Promise<string> {
+  const t = norm(textoRaw);
+  if (t === "1" || t === "2") return confirmar(p, t);
+  if (/evolucao|diagnostico|laudo|gravacao|transcricao|escore|prontuario/.test(t) &&
+      !/documento|recibo|comprovante/.test(t)) {
+    await registrar(p.telefone, "pedido clinico", "recusado por etica");
+    return reply(["Isso não vai pelo WhatsApp: evolução, diagnóstico, laudo criado pelo robô, gravação e transcrição ficam só no painel.",
+      "Documento já pronto e assinado no painel você encaminha pelo seu número profissional."]);
+  }
+  if (t === "menu" || t === "ajuda" || t === "oi" || t === "ola") {
+    await registrar(p.telefone, "menu", "respondido");
+    return reply([`Menu do WhatsApp interno PsicoEscala, ${p.nome_exibicao || "profissional"}:`,
+      "agenda hoje; agenda amanhã; pendências; pagamentos; backup;",
+      "criar sessão com Nome amanhã 14h online; cadastrar paciente Nome telefone;",
+      "como gravar sessão; pausar tudo."]);
+  }
+  if (/agenda/.test(t)) {
+    if (!pode(p, "agenda")) return reply(["Agenda desligada para você no painel. Nada foi alterado."]);
+    const r = await resumo(p.email);
+    if (!r || resumoVelho(r)) return semResumo();
+    const amanha = /amanha/.test(t);
+    const lista = (amanha ? r.agenda_amanha : r.agenda_hoje) ?? [];
+    await registrar(p.telefone, amanha ? "agenda amanha" : "agenda hoje", "respondido real");
+    if (!lista.length) return reply([`Sua agenda de ${amanha ? "amanhã" : "hoje"} está vazia no resumo sincronizado.`]);
+    return reply([`Sua agenda de ${amanha ? "amanhã" : "hoje"}:`].concat(
+      lista.slice(0, 9).map((s: any) => `${s.hora || ""} ${s.nome || ""}, ${s.modo || ""}${s.status ? ", " + s.status : ""}.`)));
+  }
+  if (/pendencia|o que falta/.test(t)) {
+    const r = await resumo(p.email);
+    if (!r || resumoVelho(r)) return semResumo();
+    const q = r.pendencias ?? {};
+    await registrar(p.telefone, "pendencias", "respondido real");
+    return reply(["Suas pendências, só contadores, sem escore:",
+      `Sessões aguardando confirmação: ${q.sessoesAguardando ?? 0}.`,
+      `Pagamentos pendentes: ${q.pagamentosPendentes ?? 0}.`,
+      `Respostas aguardando você: ${q.respostasAguardando ?? 0}.`]);
+  }
+  if (/pagamento|cobranca|pix/.test(t)) {
+    const r = await resumo(p.email);
+    if (!r || resumoVelho(r)) return semResumo();
+    const q = r.pagamentos_mes ?? {};
+    await registrar(p.telefone, "pagamentos", "respondido real");
+    return reply([`Pagamentos do mês: ${q.quantidade ?? 0}, total R$ ${q.total ?? "0,00"}.`,
+      "Cobrança e recibo você prepara e encaminha pelo seu número profissional."]);
+  }
+  if (/backup|versao/.test(t)) {
+    const r = await resumo(p.email);
+    if (!r) return semResumo();
+    const q = r.backup_status ?? {};
+    await registrar(p.telefone, "backup", "respondido real");
+    return reply([`Versão sincronizada: ${r.versao || "não informada"}.`,
+      `Último backup na nuvem: ${q.ultimoBackup || "não informado"}.`,
+      "Arquivo de backup e senha nunca vão pelo WhatsApp."]);
+  }
+  if (/criar sessao|marcar sessao|nova sessao/.test(t)) {
+    if (!pode(p, "sessoes")) return reply(["Criar sessão desligado para você no painel. Nada foi alterado."]);
+    const m = String(textoRaw).match(/com\s+(.+?)\s+(hoje|amanhã|amanha)?\s*(\d{1,2})(?:h|:(\d{2}))?/i);
+    if (!m) return reply(["Não entendi nome e hora. Nada foi alterado.",
+      "Exemplo: criar sessão com Maria amanhã 14h online."]);
+    const nome = m[1].trim().split(/\s+/)[0];
+    const quando = `${(m[2] || "amanhã").toLowerCase()} ${m[3]}h${m[4] || ""}`;
+    const modo = /presencial/.test(t) ? "presencial" : "online";
+    return pedirConfirmacao(p, "criar-sessao", { nome, quando, modo },
+      [`Criar sessão com ${nome}, ${quando}, ${modo}?`]);
+  }
+  if (/cadastrar paciente|novo paciente/.test(t)) {
+    if (!pode(p, "cadastro")) return reply(["Cadastro desligado para você no painel. Nada foi alterado."]);
+    const m = String(textoRaw).match(/paciente\s+(.+?)\s+(\d{10,13})\s*$/i);
+    if (!m) return reply(["Faltou nome ou telefone. Nada foi alterado.",
+      "Exemplo: cadastrar paciente Maria Silva 73999998888."]);
+    return pedirConfirmacao(p, "cadastrar-paciente",
+      { nome: m[1].trim(), telefone: digits(m[2]) },
+      [`Cadastrar paciente ${m[1].trim()} e criar a ficha no seu espaço?`]);
+  }
+  if (/documento|recibo|comprovante|declaracao|atestado/.test(t)) {
+    await registrar(p.telefone, "documento", "orientado painel");
+    return reply(["Documento só pronto e assinado no painel, para você conferir e encaminhar pelo seu número profissional.",
+      "Nesta etapa o robô não entrega arquivo nem cria laudo, recibo ou declaração.",
+      "Caminho: ficha do paciente, Documentos."]);
+  }
+  if (/link/.test(t)) {
+    await registrar(p.telefone, "link", "orientado painel");
+    return reply(["Link pronto você gera no painel e encaminha pelo seu número profissional.",
+      "O número interno nunca manda direto ao paciente e não inventa link.",
+      "Sessão: ficha, Gravação e transcrição. Escala: Escalas, Enviar pelo WhatsApp."]);
+  }
+  if (/como|duvida|manusear|gravar sessao/.test(t)) {
+    await registrar(p.telefone, "duvida plataforma", "respondido");
+    return reply(["Para gravar: Pacientes, abra a ficha, toque Gravação e transcrição.",
+      "Presencial: Iniciar sessão, Pausar, Encerrar.",
+      "Online: enviar link pelo WhatsApp, voltar e Iniciar sessão online."]);
+  }
+  if (/pausar tudo/.test(t)) {
+    if (p.papel !== "admin") return reply(["Só o administrador pausa tudo. Nada foi alterado."]);
+    return pedirConfirmacao(p, "pausar-tudo", {}, ["Pausar o WhatsApp interno para todos?"]);
+  }
+  if (/revogar colegas|cancelar colegas/.test(t)) {
+    if (p.papel !== "admin") return reply(["Só o administrador revoga colegas. Nada foi alterado."]);
+    return pedirConfirmacao(p, "revogar-colegas", {}, ["Cancelar o acesso de todos os colegas ao canal?"]);
+  }
+  await registrar(p.telefone, "comando desconhecido", "menu oferecido");
+  return reply(["Não entendi. Nada foi alterado. Mande menu para ver os comandos."]);
+}
+
+Deno.serve(async (req) => {
+  const url = new URL(req.url);
+  if (req.method === "GET") {
+    const mode = url.searchParams.get("hub.mode");
+    const token = url.searchParams.get("hub.verify_token") ?? "";
+    const challenge = url.searchParams.get("hub.challenge") ?? "";
+    if (mode === "subscribe" && env("WHATSAPP_VERIFY_TOKEN") &&
+        timingSafeEqual(token, env("WHATSAPP_VERIFY_TOKEN"))) {
+      return new Response(challenge, { status: 200 });
+    }
+    return new Response("Forbidden", { status: 403 });
+  }
+  if (req.method !== "POST") return new Response("Method not allowed", { status: 405 });
+  const raw = await req.text();
+  if (!(await validSignature(req, raw))) return new Response("Forbidden", { status: 403 });
+  let payload: any;
+  try { payload = JSON.parse(raw); } catch { return new Response("Bad request", { status: 400 }); }
+  const messages: any[] = [];
+  for (const entry of payload?.entry ?? [])
+    for (const change of entry?.changes ?? []) {
+      if (change?.field !== "messages") continue;
+      for (const message of change?.value?.messages ?? []) messages.push(message);
+    }
+  for (const message of messages) {
+    const from = digits(String(message?.from ?? ""));
+    if (message?.type !== "text" || !from) continue;
+    try {
+      if (await alreadyProcessed(String(message?.id ?? ""))) continue;
+      const p = await profissional(from);
+      if (!p) { await registrar(from, "estranho", "recusado sem informacao"); continue; }
+      const canalRows = await db("whatsapp_canal?id=eq.1&select=ativo");
+      const canalAtivo = !Array.isArray(canalRows) || !canalRows[0] || canalRows[0].ativo !== false;
+      if (!canalAtivo) {
+        await sendText(from, reply(["WhatsApp interno pausado no painel. Nada foi alterado."]));
+        continue;
+      }
+      if (p.status !== "ativo") {
+        await registrar(from, "acesso", p.status);
+        await sendText(from, reply([`Seu acesso ao WhatsApp interno está ${p.status}.`,
+          "Fale com o administrador. Nada foi alterado."]));
+        continue;
+      }
+      await sendText(from, await comando(p, String(message?.text?.body ?? "")));
+    } catch (error) {
+      console.error("whatsapp_webhook_error",
+        error instanceof Error ? error.message : "unknown");
+      return new Response("Processing error", { status: 500 });
+    }
+  }
+  return new Response("EVENT_RECEIVED", { status: 200 });
+});
