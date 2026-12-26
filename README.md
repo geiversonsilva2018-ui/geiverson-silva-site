@@ -19,4 +19,4 @@ Snapshot estático gerado localmente em 25/12/2026 a partir do build atual do pr
 
 - WhatsApp: (73) 99186-9059 — https://wa.me/5573991869059
 - Instagram: https://www.instagram.com/psi.geiversonsilva
-- Presencial: Edifício Módulo Center, Centro, Itabuna – BA
+- Presencial: DayHORC, Rua Ruffo Galvão, 274, 2º andar, sala da FURC — Fundação Regina Cunha, Centro, Itabuna, BA, CEP 45600-195. Local acessível, com elevador e banheiros acessíveis.
